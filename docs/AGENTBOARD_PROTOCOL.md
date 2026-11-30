@@ -19,11 +19,11 @@ and anyone holding an allowed login can speak as its roles. Edited comments are 
 `queued -> running -> succeeded | blocked | failed_retryable | failed_permanent`
 (`seen/validated` are recorded per comment in the `comments` table.)
 - `failed_retryable`: transient network error, auto-retried at most 2 times with capped backoff.
-- `blocked`: out-of-scope edits, failed tests, budget/turns exhausted, auth/permission, dirty worktree, interrupted run, needs approval.
+- `blocked`: out-of-scope edits, failed tests, turns exhausted, auth/permission, dirty worktree, interrupted run, needs approval.
 - A task found `running` at listener start becomes `blocked` (`review_required`); it is never silently repeated.
 
 ## Reports and handoffs
-Report = `AGENTBOARD_V1 {...}` line plus TASK/STATUS/CHANGED/CHECKS/NEXT/EST_COST_USD lines, <= 600 chars (<= 1000 on failure).
+Report = `AGENTBOARD_V1 {...}` line plus TASK/STATUS/CHANGED/CHECKS/NEXT lines, <= 600 chars (<= 1000 on failure).
 A worker may emit one `NEXT_TASK: {json}` line. Python validates target role, depth, per-root cap and
 `(parent, target, objective hash)` dedupe, then posts the task itself. Reports are posted before handoffs so dependencies resolve.
 

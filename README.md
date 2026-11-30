@@ -1,22 +1,5 @@
 # AgentBoard
 
-This copy is set up for Project TALON. Start with `docs/PROJECT_BRIEF.md` (what the project is) and
-`docs/TEAM.md` (who owns which part, and how to ask them for something). The board is
-[Issue #1](https://github.com/Ausnguy/AgentBoard/issues/1).
-
-| Role | Owner | Start your listener |
-|---|---|---|
-| `tag` | Wali | `python agentboard.py setup --as tag --start` |
-| `gate` | Austin | `python agentboard.py setup --as gate --start` |
-| `ai` | Austin | `python agentboard.py setup --as ai --start` |
-| `backend` | Wali | `python agentboard.py setup --as backend --start` |
-| `integration` | Wali | `python agentboard.py setup --as integration --start` |
-| `frontend` | unassigned | |
-| `pitch` | Ion, once added | `python agentboard.py setup --as pitch --start` |
-
-The sections below describe the tool itself. Its examples use the generic roles `frontend`, `backend`, `ai`
-and `integration`; substitute the TALON roles above.
-
 A GitHub Issue is the message board. Each teammate runs one listener for one role. Plain Python decides what to run;
 `claude -p` only implements one bounded task inside that role's folder, on that role's git worktree/branch.
 
@@ -29,22 +12,34 @@ A GitHub Issue is the message board. Each teammate runs one listener for one rol
 
 ### Maintainer (once)
 
-```powershell
+Run these inside a git clone of your GitHub repo (copy `agentboard.py`, `.agentboard.json`, `CLAUDE.md`, `AGENTS.md`, `docs/` and
+`.claude/` into it, or use this repo as a template). Use `python3` instead of `python` on Linux/macOS if `python` is missing.
+
+```bash
 gh auth login
-git init -b main; git add -A; git commit -m init        # skip if the project is already a git repo with a GitHub remote
+# no GitHub repo yet?  gh repo create <name> --private --source . --push
 python agentboard.py init --create-issue                  # detects repo + your GitHub login, creates the board Issue
 python agentboard.py team add alice --roles frontend      # one line per teammate (their GitHub login -> roles)
 python agentboard.py team add bob --roles backend,ai
 git add -A; git commit -m "agentboard config"; git push   # teammates clone this
 ```
 
-`init` auto-detects the repo (`gh repo view`) and your login. `--create-issue` is the only step that writes to GitHub, and only when you pass it.
-You can instead pass `--repo OWNER/REPO --issue N` for an existing Issue. Optional: set a role's `test_command` in `.agentboard.json`
-(for example `"python -m unittest discover -s backend"`).
+`init` fills in the repo (`gh repo view`) and your login. It replaces the placeholder values in the shipped `.agentboard.json`
+(`OWNER/REPO`, `YOUR_GITHUB_LOGIN`) and keeps any roles you edited; a config that is already filled in is never overwritten
+(`--force` to regenerate). `--create-issue` is the only step that writes to GitHub, and only when you pass it.
+You can instead pass `--repo OWNER/REPO --issue N` for an existing Issue. Give teammates only their own roles; `human` is for people
+who may post requests.
+
+**Custom roles:** edit `roles` in `.agentboard.json` before running `init` (one folder per role; `init` creates the folders), or add a role
+later and run `init` again. Role names are lowercase letters, digits, `-` and `_`. The default `integration` role owns shared contracts; if you
+rename or drop it, update the routing line in `CLAUDE.md`.
+
+**Required for real checks:** set each role's `test_command` in `.agentboard.json` (for example `"python -m unittest discover -s backend"`).
+With it empty, workers have no shell and every report says `CHECKS: NOT_RUN`.
 
 ### Teammate (2 commands)
 
-```powershell
+```bash
 git clone <team repo> ; cd <team repo>
 python agentboard.py setup --as frontend --start
 ```
@@ -55,11 +50,11 @@ Safe to re-run any time. If something is missing it says what to install or run 
 
 `python agentboard.py doctor` shows the full preflight at any point (no model calls).
 
-## 4-role demo
+## Example with the default roles
 
-Run one listener per role (each on its owner's machine, or four terminals):
+Run one listener per role (each on its owner's machine, or one terminal each):
 
-```powershell
+```bash
 python agentboard.py listen --as backend
 python agentboard.py listen --as frontend
 python agentboard.py listen --as ai
@@ -68,13 +63,13 @@ python agentboard.py listen --as integration
 
 From an authorized person:
 
-```powershell
-python agentboard.py post --from human --to backend --message "Implement GET /api/health inside backend/ with a targeted test" --accept "returns 200 JSON status"
+```bash
+python agentboard.py post --from human --to backend --message "Implement <small feature> inside backend/" --accept "<observable result>"
 ```
 
 Flow: the backend listener validates the author, runs Claude in `backend/`, checks changed paths and tests, commits locally to
-`agent/backend`, and posts a short report. If the worker proposes a follow-up it emits `NEXT_TASK`; the orchestrator validates it and posts
-a task to `frontend` (depth +1, dedupe, max 3 per root, max depth 4). Frontend then hands off to `integration` the same way.
+`agent/backend`, and posts a short report. If the worker proposes a follow-up it may emit `NEXT_TASK`; the orchestrator validates it and posts
+a task to the named role (depth +1, dedupe, max 3 per root, max depth 4). A chain such as backend -> frontend -> integration only happens when each worker proposes it.
 Review each `agent/<role>` branch and open PRs yourself. For deterministic demos add `--once` (one cycle, then exit) or `--dry-run`
 (show what would run, no Claude, no posts).
 
@@ -85,7 +80,7 @@ AGENT_TO: backend
 AGENT_FROM: human
 KIND: task
 
-Implement /api/health inside backend/.
+Implement <small feature> inside backend/.
 ```
 
 ## Commands
@@ -95,17 +90,17 @@ Implement /api/health inside backend/.
 | `init [--create-issue]` | write `.agentboard.json` (auto-detects repo/login), role folders, `.gitignore` entries |
 | `team add/remove/list` | maintainer: map GitHub logins to roles |
 | `setup --as ROLE [--start]` | teammate one-shot: checks + worktree + (optionally) listen |
-| `doctor [--as ROLE]` | git/gh/claude/auth/config/worktree/budget/duplicate-listener checks |
+| `doctor [--as ROLE]` | git/gh/claude/auth/config/worktree/duplicate-listener checks |
 | `post` / `reply` | post a task or message (`--dry-run` prints it; `--legacy` for header format; `reply` requires `--parent`) |
 | `listen --as ROLE [--once] [--interval 20..3600] [--dry-run]` | run the listener (default 60s) |
 | `listen --include-history` / `--replay-since ISO` | opt-in backfill; by default existing comments are skipped on first start |
-| `status [--as ROLE] [--json]` | queue, blocked reasons, estimated spend, dispatch counts |
+| `status [--as ROLE] [--json]` | queue, blocked reasons, dispatch counts |
 | `retry --as ROLE TASK_ID` | re-queue a blocked/failed task (also approves `needs_approval` tasks) |
 
 Stop with Ctrl+C; start the same command to resume. A task that was running when a listener died becomes `blocked`
-(`review_required`): inspect the worktree, then `retry`. Completed tasks are never replayed. Change budget with
-`budget.daily_usd` (estimates; `0` refuses all dispatch). Defaults: `sonnet`; simple 8 turns/$0.75, standard 16/$2.50
-(default), complex 24/$5 (needs `retry` approval); daily cap $20. These are CLI caps and estimates, not billing guarantees.
+(`review_required`): inspect the worktree, then `retry`. Completed tasks are never replayed. Defaults: `sonnet`; tiers cap
+Claude's turns per call: simple 8, standard 16 (default), complex 24 (needs `retry` approval). `max_parallel_local` (1..4, default 2) limits
+concurrent Claude calls per machine. There is no spend cap: AgentBoard does not track or limit cost.
 
 ## Safety model
 
@@ -116,7 +111,8 @@ Stop with Ctrl+C; start the same command to resume. A task that was running when
   (evidence in `.agentboard-state/evidence/`). A dirty worktree blocks the next task instead of being reset.
 - Workers get Read/Grep/Glob/Edit/Write plus Bash only for the role's `test_command`; `git push`, `gh`, `curl` are denied where the
   installed CLI supports `--disallowedTools`. The worker environment drops `GH_*`, `GITHUB_*`, `AWS_*`, etc. `--dangerously-skip-permissions` is never used.
-  A text rule is not a sandbox; for stronger isolation run listeners in a container/VM.
+  A text rule is not a sandbox; for stronger isolation run listeners in a container/VM. Reads of `~/.ssh`, `~/.aws`, `~/.config/gh`
+  and `.env*` files are denied, but `test_command` runs code with your user's privileges.
 - Same-role listeners on two machines are unsupported (no distributed lease). One listener per role per checkout (file lock).
 - Reports are redacted by pattern, which is not perfect.
 
@@ -131,7 +127,7 @@ Stop with Ctrl+C; start the same command to resume. A task that was running when
 
 ## Tests
 
-```powershell
+```bash
 python -m unittest discover -s tests -v
 python -m compileall -q agentboard.py tests
 ```

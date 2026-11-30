@@ -16,13 +16,12 @@ ROLES = ["frontend", "backend", "ai", "integration"]
 T0 = 1_800_000_000.0
 
 
-def make_cfg(tmp, daily=20.0):
+def make_cfg(tmp):
     cfg = json.loads(json.dumps(ab.DEFAULT_CONFIG))
     cfg.update(repo="o/r", issue=1)
     cfg["users"] = {"Alice": ["human"] + ROLES, "bob": ["frontend"]}
     for r in ROLES:
         cfg["roles"][r]["worktree"] = f"wt/{r}"
-    cfg["budget"]["daily_usd"] = daily
     cfg["_dir"] = str(tmp)
     ab.validate_config(cfg)
     return cfg
@@ -88,15 +87,15 @@ class FakeClaude:
         self.calls.append(prompt)
         if self.fn:
             return self.fn(Path(cwd), prompt, len(self.calls))
-        return ab.RunResult("ok", text="STATUS: succeeded", cost=0.1)
+        return ab.RunResult("ok", text="STATUS: succeeded")
 
 
-def writer(relpath, text="x = 1\n", reply="STATUS: succeeded\nCHECKS: none", cost=0.2):
+def writer(relpath, text="x = 1\n", reply="STATUS: succeeded\nCHECKS: none"):
     def fn(cwd, prompt, n):
         p = cwd / relpath
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
-        return ab.RunResult("ok", text=reply, cost=cost, turns=3)
+        return ab.RunResult("ok", text=reply, turns=3)
     return fn
 
 
@@ -297,7 +296,7 @@ class GitHubTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         gh = FakeGH()
         b = ab.Board(make_cfg(tmp), "backend", ab.Store(":memory:"), gh, None, clock=lambda: T0, out=lambda *a: None)
-        body = ab.build_report(b.cfg, {"task_id": "task00001", "role": "backend", "frm": "human"}, "succeeded", ["a"], "", "", 0.1, "", "")
+        body = ab.build_report(b.cfg, {"task_id": "task00001", "role": "backend", "frm": "human"}, "succeeded", ["a"], "", "", "", "")
         b.enqueue("report", "task00001", body)
         gh.fail_post = ab.AmbiguousPost("timeout", transient=True)
         b.flush_outbox()
@@ -319,15 +318,13 @@ class GitHubTests(unittest.TestCase):
 class ClaudeTests(Base):
     def test_13_classification(self):
         P = ab.parse_claude_output
-        self.assertEqual(P(json.dumps({"type": "result", "subtype": "success", "result": "STATUS: succeeded", "total_cost_usd": 0.42, "num_turns": 4}), 0, "").outcome, "ok")
-        self.assertEqual(P(json.dumps({"subtype": "error_max_budget_usd", "is_error": True}), 1, "").outcome, "budget")
+        self.assertEqual(P(json.dumps({"type": "result", "subtype": "success", "result": "STATUS: succeeded", "num_turns": 4}), 0, "").outcome, "ok")
         self.assertEqual(P(json.dumps({"subtype": "error_max_turns", "is_error": True}), 1, "").outcome, "max_turns")
         self.assertEqual(P("", 1, "Error: Not logged in. Please run /login").outcome, "auth")
         self.assertEqual(P(json.dumps({"is_error": True, "result": "Invalid API key"}), 1, "").outcome, "auth")
         self.assertEqual(P("", 1, "ECONNRESET").outcome, "network")
         self.assertEqual(P("garbage", 1, "boom").outcome, "error")
         self.assertEqual(P(json.dumps({"result": "", "permission_denials": [{"tool": "Bash"}]}), 0, "").outcome, "permission")
-        self.assertEqual(P(json.dumps({"result": "ok", "total_cost_usd": 0.5}), 0, "").cost, 0.5)
 
         def help_run(cmd, **kw):
             if "--help" in cmd:
@@ -337,20 +334,20 @@ class ClaudeTests(Base):
         self.assertEqual(r.run("p", self.tmp, "standard").outcome, "timeout")
         cmd = r.command("simple")
         self.assertEqual(cmd[cmd.index("--max-turns") + 1], "8")
-        self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "0.75")
+        self.assertNotIn("--max-budget-usd", cmd)
         self.assertNotIn("--dangerously-skip-permissions", cmd)
         self.assertNotIn("--disallowedTools", cmd)  # unsupported flag omitted, not guessed
         self.assertEqual(ab.ClaudeRunner(self.cfg, "backend", which=lambda b: None).run("p", self.tmp, "simple").outcome, "missing_cli")
 
     def test_13b_classified_outcomes_become_task_states(self):
-        cases = {"budget": "blocked", "max_turns": "blocked", "auth": "blocked", "permission": "blocked", "timeout": "failed_permanent",
+        cases = {"max_turns": "blocked", "auth": "blocked", "permission": "blocked", "timeout": "failed_permanent",
                  "error": "failed_permanent"}
         for outcome, expected in cases.items():
             tmp = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, tmp, True)
             self.tmp, self.cfg = tmp, make_cfg(tmp)
             b = self.board(gh=FakeGH([comment(1, "alice", envelope())]),
-                           claude=FakeClaude(lambda cwd, p, n, o=outcome: ab.RunResult(o, detail="d", cost=0.3)))
+                           claude=FakeClaude(lambda cwd, p, n, o=outcome: ab.RunResult(o, detail="d")))
             b.ingest(include_history=True)
             b.dispatch()
             self.assertEqual(self.status(b, "task00001"), expected, outcome)
@@ -459,21 +456,6 @@ class FlowTests(Base):
         self.assertIn("per root", b._plan_handoff(parent, {**nt, "objective": "yet another"})[0])
         self.assertIn("unknown", b._plan_handoff(parent, {**nt, "to": "ceo"})[0])
 
-    def test_17_budget_gate_zero_claude_calls(self):
-        cfg = make_cfg(self.tmp, daily=3.0)
-        claude = FakeClaude(writer("backend/a.py", cost=0.9))
-        b = self.board(gh=FakeGH([comment(1, "alice", envelope("task00001")), comment(2, "alice", envelope("task00002"))]), claude=claude, cfg=cfg)
-        b.ingest(include_history=True)
-        b.dispatch()
-        self.assertEqual(len(claude.calls), 1)  # $0.90 spent; 0.90 + $2.50 cap exceeds the $3 daily budget
-        self.assertEqual(self.status(b, "task00002"), "queued")
-        cfg0 = make_cfg(self.tmp, daily=0)
-        claude0 = FakeClaude()
-        b0 = self.board(role="ai", gh=FakeGH([comment(1, "alice", envelope("task00009", to="ai"))]), claude=claude0, cfg=cfg0)
-        b0.ingest(include_history=True)
-        b0.dispatch()
-        self.assertEqual(claude0.calls, [])
-
     def test_approval_required_tasks_wait_for_retry(self):
         claude = FakeClaude(writer("backend/a.py"))
         b = self.board(gh=FakeGH([comment(1, "alice", envelope("task00001", tier="complex"))]), claude=claude)
@@ -524,10 +506,10 @@ class FlowTests(Base):
     def test_redaction_and_report_length(self):
         t = {"task_id": "task00001", "role": "backend", "frm": "human"}
         text = ab.build_report(self.cfg, t, "failed", [f"backend/f{i}.py" for i in range(30)],
-                               "cmd -> FAIL " + "x" * 2000 + " ghp_" + "b" * 30, "n" * 2000, None, "", "http://l")
+                               "cmd -> FAIL " + "x" * 2000 + " ghp_" + "b" * 30, "n" * 2000, "", "http://l")
         self.assertLessEqual(len(text), 1000)
         self.assertNotIn("ghp_", text)
-        self.assertIn("EST_COST_USD: unavailable", text)
+        self.assertNotIn("COST", text)
         self.assertEqual(ab.redact("Authorization: Bearer abcdefghijklmnopqrstuvwx"), "[REDACTED]")
 
 
@@ -540,6 +522,21 @@ class CliTests(Base):
             except SystemExit as e:
                 code = e.code
         return code, out.getvalue(), err.getvalue()
+
+    def test_18b_init_fills_in_shipped_template(self):
+        cfgp = self.tmp / ".agentboard.json"
+        tpl = json.loads(json.dumps(ab.DEFAULT_CONFIG))
+        tpl["roles"] = {"web": {"paths": ["web/"]}, "api": {"paths": ["api/"]}}
+        cfgp.write_text(json.dumps(tpl), encoding="utf-8")
+        code, out, _ = self.run_cli("init", "--repo", "o/r", "--issue", "3", "--user", "alice=human,web")
+        self.assertEqual(code, 0, out)
+        cfg = json.loads(cfgp.read_text(encoding="utf-8"))
+        self.assertEqual((cfg["repo"], cfg["issue"]), ("o/r", 3))
+        self.assertEqual(set(cfg["roles"]), {"web", "api"})  # custom roles kept
+        self.assertTrue((self.tmp / "api" / ".gitkeep").exists())
+        self.assertFalse((self.tmp / "frontend").exists())
+        self.assertNotIn("YOUR_GITHUB_LOGIN", cfg["users"])
+        self.assertIn("not overwriting", self.run_cli("init")[1])  # a configured file is left alone
 
     def test_18_cli_validation(self):
         code, out, _ = self.run_cli("doctor")
@@ -621,7 +618,7 @@ class CliTests(Base):
         b.store.db.close()
         # status reads the on-disk DB; persist one via a real store path
         s = ab.Store(ab.state_path(self.cfg, "backend"))
-        s.db.execute("INSERT INTO runs VALUES('r1','t','1','sonnet','x',1.5,0.4,'ok',3)")
+        s.db.execute("INSERT INTO runs VALUES('r1','t','1','sonnet','x',1.5,'ok',3)")
         data = ab.collect_status(self.cfg, ["backend"])
         self.assertEqual(data["backend"]["dispatch_count"], 1)
         self.assertEqual(data["backend"]["run_ok_ratio"], 1.0)

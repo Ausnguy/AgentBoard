@@ -1,7 +1,7 @@
 # Third-party notice
 
 Agents, skills and commands under .claude/ (except .claude/skills/agentboard-ops) are copied from
-https://github.com/affaan-m/ECC (v2.2.3, commit b38be6a), MIT licensed. Unmodified. Full upstream is not vendored here.
+https://github.com/affaan-m/ECC (v2.2.3, commit b38be6a), MIT licensed. Unmodified, but the `build-fix` command and `build-error-resolver` agent were left out. Full upstream is not vendored here.
 
 MIT License
 

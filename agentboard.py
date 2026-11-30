@@ -31,7 +31,7 @@ CONFIG_NAME = ".agentboard.json"
 STATE_DIR = ".agentboard-state"
 KINDS = {"task", "report", "blocked", "request"}
 PRIORITIES = {"high": 0, "normal": 1, "low": 2}
-TIERS = {"simple": (8, 0.75), "standard": (16, 2.50), "complex": (24, 5.00)}
+TIERS = {"simple": 8, "standard": 16, "complex": 24}  # max turns per Claude call
 MAX_BODY = 6000
 MAX_ACCEPT = 8
 MAX_DEPS = 4
@@ -54,7 +54,7 @@ DEFAULT_CONFIG = {
     "roles": DEFAULT_ROLES,
     "claude": {"bin": "claude", "model": "sonnet", "default_tier": "standard", "timeout_seconds": 900,
                "extra_allowed_tools": []},
-    "budget": {"daily_usd": 20.0, "max_parallel_local": 2},
+    "max_parallel_local": 2,
     "interval": 60,
 }
 SECRET_PATTERNS = [
@@ -193,11 +193,9 @@ def validate_config(cfg, live=False):
     iv = cfg.get("interval")
     if not isinstance(iv, int) or not 20 <= iv <= 3600:
         raise ConfigError("interval must be an integer 20..3600")
-    if not isinstance(cfg["budget"].get("daily_usd"), (int, float)) or cfg["budget"]["daily_usd"] < 0:
-        raise ConfigError("budget.daily_usd must be a number >= 0")
-    par = cfg["budget"].get("max_parallel_local", 2)
-    if not isinstance(par, int) or not 1 <= par <= 4:
-        raise ConfigError("budget.max_parallel_local must be 1..4")
+    par = cfg.get("max_parallel_local", 2)
+    if not isinstance(par, int) or isinstance(par, bool) or not 1 <= par <= 4:
+        raise ConfigError("max_parallel_local must be 1..4")
     if live:
         if not REPO_RE.match(str(cfg.get("repo"))) or cfg["repo"] == "OWNER/REPO":
             raise ConfigError("set 'repo' to your real OWNER/REPO in .agentboard.json")
@@ -376,7 +374,7 @@ def task_envelope(msg):
     return "AGENTBOARD_V1\n```json\n" + json.dumps(d, indent=2) + "\n```"
 
 
-def build_report(cfg, task, status, changed, checks, nxt, cost, commit, comment_link):
+def build_report(cfg, task, status, changed, checks, nxt, commit, comment_link):
     """Deterministic <=600 char report (<=1000 on failure). Never includes model transcript."""
     limit = 600 if status == "succeeded" else 1000
     head = "AGENTBOARD_V1 " + json.dumps({"v": 1, "kind": "report", "task_id": task["task_id"], "from": task["role"],
@@ -384,8 +382,7 @@ def build_report(cfg, task, status, changed, checks, nxt, cost, commit, comment_
     ch = changed if len(changed) <= 8 else None
     changed_s = ", ".join(changed) if ch is not None else f"{len(changed)} files"
     lines = [head, f"TASK: {task['task_id']}", f"STATUS: {status}", f"CHANGED: {changed_s or 'none'}",
-             f"CHECKS: {checks or 'NOT_RUN'}", f"NEXT: {nxt or 'none'}",
-             f"EST_COST_USD: {('%.2f' % cost) if cost is not None else 'unavailable'}"]
+             f"CHECKS: {checks or 'NOT_RUN'}", f"NEXT: {nxt or 'none'}"]
     if commit:
         lines.append(f"BRANCH: {cfg['roles'][task['role']]['branch']}@{commit[:8]}")
     if comment_link:
@@ -539,7 +536,7 @@ CREATE TABLE IF NOT EXISTS tasks(task_id TEXT PRIMARY KEY, seq INTEGER, comment_
   parent_id TEXT, root_id TEXT, frm TEXT, role TEXT, title TEXT, objective TEXT, acceptance TEXT,
   allowed_paths TEXT, depends_on TEXT, priority TEXT, tier TEXT, handoff_depth INTEGER, status TEXT,
   reason TEXT, attempts INTEGER DEFAULT 0, retries INTEGER DEFAULT 0, not_before REAL, run_id TEXT,
-  summary TEXT, changed TEXT, checks TEXT, cost REAL, model TEXT, commit_sha TEXT, created TEXT, updated TEXT);
+  summary TEXT, changed TEXT, checks TEXT, model TEXT, commit_sha TEXT, created TEXT, updated TEXT);
 CREATE TABLE IF NOT EXISTS reports(task_id TEXT, from_role TEXT, status TEXT, comment_id INTEGER,
   PRIMARY KEY(task_id, comment_id));
 CREATE TABLE IF NOT EXISTS handoffs(parent_id TEXT, target TEXT, obj_hash TEXT, task_id TEXT, root_id TEXT,
@@ -547,8 +544,7 @@ CREATE TABLE IF NOT EXISTS handoffs(parent_id TEXT, target TEXT, obj_hash TEXT, 
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, task_id TEXT, body TEXT,
   status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, comment_id INTEGER, UNIQUE(kind, task_id));
 CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY, task_id TEXT, attempt INTEGER, model TEXT, started TEXT,
-  duration REAL, cost REAL, outcome TEXT, turns INTEGER);
-CREATE TABLE IF NOT EXISTS spend(day TEXT PRIMARY KEY, usd REAL DEFAULT 0, calls INTEGER DEFAULT 0);
+  duration REAL, outcome TEXT, turns INTEGER);
 """
 
 
@@ -583,14 +579,6 @@ class Store:
 
     def set_meta(self, k, v):
         self.db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
-
-    def spent_today(self, day):
-        r = self.one("SELECT usd FROM spend WHERE day=?", (day,))
-        return r["usd"] if r else 0.0
-
-    def add_spend(self, day, usd):
-        self.db.execute("INSERT INTO spend(day,usd,calls) VALUES(?,?,1) ON CONFLICT(day) DO UPDATE SET "
-                        "usd=usd+excluded.usd, calls=calls+1", (day, usd))
 
 
 # ----------------------------------------------------------------------------
@@ -634,9 +622,8 @@ class FileLock:
 # ----------------------------------------------------------------------------
 @dataclass
 class RunResult:
-    outcome: str  # ok|timeout|auth|network|budget|max_turns|permission|error|missing_cli
+    outcome: str  # ok|timeout|auth|network|max_turns|permission|error|missing_cli
     text: str = ""
-    cost: float | None = None
     turns: int | None = None
     duration: float = 0.0
     detail: str = ""
@@ -695,12 +682,8 @@ def parse_claude_output(stdout, rc, stderr):
         return RunResult("error" if rc == 0 else classify_text(stderr or stdout), text=clip(stdout, 4000),
                          detail=clip(redact(stderr or "no JSON output"), 300))
     text = str(data.get("result") or "")
-    cost = data.get("total_cost_usd", data.get("cost_usd"))
-    cost = float(cost) if isinstance(cost, (int, float)) else None
     sub = str(data.get("subtype") or "")
-    base = dict(text=clip(text, 6000), cost=cost, turns=data.get("num_turns"))
-    if sub == "error_max_budget_usd":
-        return RunResult("budget", **base)
+    base = dict(text=clip(text, 6000), turns=data.get("num_turns"))
     if sub == "error_max_turns":
         return RunResult("max_turns", **base)
     if data.get("is_error") or rc != 0:
@@ -725,7 +708,7 @@ class ClaudeRunner:
         b = self._bin()
         p = self.runner([b, "--help"], capture_output=True, text=True, timeout=30, encoding="utf-8", errors="replace")
         help_text = (p.stdout or "") + (p.stderr or "")
-        self.supported = {f for f in ("--model", "--max-turns", "--max-budget-usd", "--output-format", "--allowedTools",
+        self.supported = {f for f in ("--model", "--max-turns", "--output-format", "--allowedTools",
                                       "--disallowedTools", "--permission-mode") if f in help_text}
         return self.supported
 
@@ -738,13 +721,13 @@ class ClaudeRunner:
         return tools + list(self.cfg["claude"].get("extra_allowed_tools", []))
 
     def command(self, tier):
-        turns, budget = TIERS[tier]
+        turns = TIERS[tier]
         sup = self.supported if self.supported is not None else self.probe()
         cmd = [self._bin(), "-p"]
         c = self.cfg["claude"]
-        flags = [("--model", c["model"]), ("--max-turns", str(turns)), ("--max-budget-usd", str(budget)),
+        flags = [("--model", c["model"]), ("--max-turns", str(turns)),
                  ("--output-format", "json"), ("--allowedTools", ",".join(self.tools())),
-                 ("--disallowedTools", "Bash(git push:*),Bash(gh:*),Bash(curl:*),Bash(rm:*)"),
+                 ("--disallowedTools", "Bash(git push:*),Bash(gh:*),Bash(curl:*),Bash(rm:*),Read(~/.config/gh/**),Read(~/.aws/**),Read(~/.ssh/**),Read(**/.env*)"),
                  ("--permission-mode", "acceptEdits")]
         for f, v in flags:
             if f in sup:
@@ -1025,19 +1008,11 @@ class Board:
         sets = ", ".join(f"{k}=?" for k in cols)
         self.store.db.execute(f"UPDATE tasks SET {sets} WHERE task_id=?", (*cols.values(), task_id))
 
-    def budget_ok(self, tier):
-        daily = float(self.cfg["budget"]["daily_usd"])
-        return daily > 0 and self.store.spent_today(self.day()) + TIERS[tier][1] <= daily
-
     def dispatch(self, dry_run=False, max_tasks=50):
         done = 0
         while done < max_tasks:
             task = self.next_ready()
             if not task:
-                break
-            if not self.budget_ok(task["tier"]):
-                self.out(f"budget gate: ${self.store.spent_today(self.day()):.2f} spent today, cap "
-                         f"${self.cfg['budget']['daily_usd']}; no further dispatch (0 Claude calls)")
                 break
             if dry_run:
                 self.out(f"[dry-run] would run {task['task_id']} ({task['tier']}): {task['title']}")
@@ -1099,8 +1074,7 @@ class Board:
             self._evidence(task, wt)
             return self._finish(task, "blocked", f"out_of_scope edits: {', '.join(bad[:5])}", changed=changed)
         if res.outcome != "ok":
-            table = {"budget": ("blocked", "budget_exhausted (partial work left in worktree)"),
-                     "max_turns": ("blocked", "max_turns reached (partial work left in worktree)"),
+            table = {"max_turns": ("blocked", "max_turns reached (partial work left in worktree)"),
                      "auth": ("blocked", "claude auth required: run `claude auth login`"),
                      "permission": ("blocked", f"permission denied for a required tool/command: {res.detail}"),
                      "missing_cli": ("blocked", res.detail), "timeout": ("failed_permanent", "claude timed out")}
@@ -1123,17 +1097,16 @@ class Board:
             return self._finish(task, "blocked", "; ".join(issues[:3]), changed=changed)
         verdict, tail = self.tests(self.rcfg["test_command"], wt)
         if verdict == "FAIL":  # one self-fix attempt, then escalate
-            if self.budget_ok(task["tier"]):
-                fix = build_prompt(self.cfg, self.role, task, paths, "Tests failed. Fix only within ALLOWED WRITES. Last output lines:\n<<<TEST_OUTPUT\n"
-                                   + sanitize_for_prompt(tail) + "\nTEST_OUTPUT>>>")
-                res2 = self._call_claude(task, fix, wt)
-                changed = changed_paths(wt)
-                bad = [p for p in changed if not any(within(p, a) for a in paths)]
-                if bad:
-                    self._evidence(task, wt)
-                    return self._finish(task, "blocked", f"out_of_scope edits: {', '.join(bad[:5])}", changed=changed)
-                if res2.outcome == "ok":
-                    verdict, tail = self.tests(self.rcfg["test_command"], wt)
+            fix = build_prompt(self.cfg, self.role, task, paths, "Tests failed. Fix only within ALLOWED WRITES. Last output lines:\n<<<TEST_OUTPUT\n"
+                               + sanitize_for_prompt(tail) + "\nTEST_OUTPUT>>>")
+            res2 = self._call_claude(task, fix, wt)
+            changed = changed_paths(wt)
+            bad = [p for p in changed if not any(within(p, a) for a in paths)]
+            if bad:
+                self._evidence(task, wt)
+                return self._finish(task, "blocked", f"out_of_scope edits: {', '.join(bad[:5])}", changed=changed)
+            if res2.outcome == "ok":
+                verdict, tail = self.tests(self.rcfg["test_command"], wt)
             if verdict == "FAIL":
                 self._evidence(task, wt)
                 return self._finish(task, "blocked", "tests failed after one self-fix", changed=changed,
@@ -1151,14 +1124,11 @@ class Board:
         if self.claude is None:
             return RunResult("missing_cli", detail="no engine configured")
         res = self.claude.run(prompt, wt, task["tier"])
-        est = res.cost if res.cost is not None else (TIERS[task["tier"]][1] if res.outcome != "missing_cli" else 0.0)
         run_id = uuid.uuid4().hex[:12]
         with self.store.tx() as db:
-            db.execute("INSERT INTO runs(run_id,task_id,attempt,model,started,duration,cost,outcome,turns) VALUES(?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO runs(run_id,task_id,attempt,model,started,duration,outcome,turns) VALUES(?,?,?,?,?,?,?,?)",
                        (run_id, task["task_id"], task["attempts"], self.cfg["claude"]["model"], now_iso(self.clock()),
-                        res.duration, res.cost, res.outcome, res.turns))
-            if res.outcome != "missing_cli":
-                self.store.add_spend(self.day(), est)
+                        res.duration, res.outcome, res.turns))
         return res
 
     def _evidence(self, task, wt):
@@ -1170,7 +1140,6 @@ class Board:
 
     def _finish(self, task, status, reason, changed=(), checks="", commit="", next_task=None, status_word=None):
         word = status_word or {"succeeded": "succeeded", "blocked": "blocked"}.get(status, "failed")
-        cost = self.store.one("SELECT SUM(cost) c FROM runs WHERE task_id=?", (task["task_id"],))["c"]
         link = self.link(task["comment_id"])
         nxt_note, handoff_body, hid = "", None, None
         if status == "succeeded" and next_task:
@@ -1178,10 +1147,10 @@ class Board:
         elif status != "succeeded":
             nxt_note = clip(reason, 200) if reason else ""
         report = build_report(self.cfg, task, word, list(changed), checks, nxt_note or ("human review of branch" if commit else ""),
-                              cost, commit, link)
+                              commit, link)
         with self.store.tx() as db:
-            db.execute("UPDATE tasks SET status=?, reason=?, summary=?, changed=?, checks=?, cost=?, model=?, commit_sha=?, updated=? WHERE task_id=?",
-                       (status, reason, clip(redact(reason or checks), 300), json.dumps(list(changed)), checks, cost,
+            db.execute("UPDATE tasks SET status=?, reason=?, summary=?, changed=?, checks=?, model=?, commit_sha=?, updated=? WHERE task_id=?",
+                       (status, reason, clip(redact(reason or checks), 300), json.dumps(list(changed)), checks,
                         self.cfg["claude"]["model"], commit, now_iso(self.clock()), task["task_id"]))
             db.execute("INSERT OR IGNORE INTO outbox(kind,task_id,body) VALUES('report',?,?)", (task["task_id"], report))
             if handoff_body:
@@ -1247,19 +1216,32 @@ def state_path(cfg, role):
 
 def cmd_init(a):
     p = Path(a.config)
-    if p.exists() and not a.force:
+    template = False
+    if p.exists():
+        try:
+            old = json.loads(p.read_text(encoding="utf-8"))
+            template = old.get("repo") == "OWNER/REPO" or "YOUR_GITHUB_LOGIN" in old.get("users", {})
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    if p.exists() and not a.force and not template:
         print(f"{p} exists; not overwriting (use --force).")
     else:
         cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        if template and not a.force:  # keep a customised role set from the shipped template
+            for k in ("roles", "claude", "max_parallel_local", "interval", "base_ref"):
+                if k in old:
+                    cfg[k] = old[k]
+            cfg["users"] = {"YOUR_GITHUB_LOGIN": ["human", *cfg["roles"]]}
+            print(f"{p} is the unconfigured template; filling in repo, issue and login.")
         cfg["repo"] = a.repo or detect_repo() or cfg["repo"]
         if a.issue:
             cfg["issue"] = a.issue
         branch = detect_branch(p.resolve().parent)
-        if branch:
+        if branch and not (template and not a.force and old.get("base_ref")):
             cfg["base_ref"] = branch
         me = None if a.user else gh_login()
         if me:  # the person running init owns every role until `team add` says otherwise
-            cfg["users"] = {me: ["human", *DEFAULT_ROLES]}
+            cfg["users"] = {me: ["human", *cfg["roles"]]}
             print(f"detected GitHub login: {me}")
         if a.create_issue:
             if not REPO_RE.match(cfg["repo"]) or cfg["repo"] == "OWNER/REPO":
@@ -1274,9 +1256,10 @@ def cmd_init(a):
         p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         print(f"wrote {p}")
     base = p.resolve().parent
-    for r in DEFAULT_ROLES:
-        (base / r).mkdir(exist_ok=True)
-        (base / r / ".gitkeep").touch()
+    for rc in load_config(p)["roles"].values():
+        folder = base / rc["paths"][0]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ".gitkeep").touch()
     gi = base / ".gitignore"
     existing = gi.read_text(encoding="utf-8") if gi.exists() else ""
     add = [x for x in (f"{STATE_DIR}/", ".env", "__pycache__/") if x not in existing]
@@ -1285,8 +1268,9 @@ def cmd_init(a):
     cfg = load_config(p)
     print(f"repo={cfg['repo']} issue={cfg['issue']} base_ref={cfg['base_ref']}")
     print("Next: commit .agentboard.json + role folders and push, so teammates can clone.")
-    print("  Add teammates:  python agentboard.py team add THEIR_LOGIN --roles frontend")
-    print("  Your own setup: python agentboard.py setup --as backend --start")
+    first = next(iter(cfg["roles"]))
+    print(f"  Add teammates:  python agentboard.py team add THEIR_LOGIN --roles {first}")
+    print(f"  Your own setup: python agentboard.py setup --as {first} --start")
 
 
 def gh_login():
@@ -1453,7 +1437,6 @@ def cmd_doctor(a):
         free = lock.acquire()
         lock.release()
         add(f"listener duplicate[{r}]", "NO" if free else "YES", "", "stop the other listener for this role")
-    add("budget", "OK" if cfg["budget"]["daily_usd"] > 0 else "ZERO", f"${cfg['budget']['daily_usd']}/day (estimated)", "raise budget.daily_usd to allow dispatch")
     return _print_doctor(rows, bad)
 
 
@@ -1516,7 +1499,7 @@ def cmd_listen(a):
     if not lock.acquire():
         print(f"another listener for role '{role}' is already running on this machine", file=sys.stderr)
         return 2
-    par = cfg["budget"]["max_parallel_local"]
+    par = cfg["max_parallel_local"]
 
     def slots():
         for i in range(par):
@@ -1553,11 +1536,9 @@ def collect_status(cfg, roles):
             continue
         s = Store(p)
         counts = {x["status"]: x["c"] for x in s.q("SELECT status, COUNT(*) c FROM tasks GROUP BY status")}
-        runs = s.one("SELECT COUNT(*) n, SUM(cost) cost, SUM(duration) dur FROM runs")
+        runs = s.one("SELECT COUNT(*) n, SUM(duration) dur FROM runs")
         ok = s.one("SELECT COUNT(*) n FROM runs WHERE outcome='ok'")["n"]
-        day = datetime.now().strftime("%Y-%m-%d")
-        out[r] = {"tasks": counts, "dispatch_count": runs["n"], "est_usd_total": runs["cost"],
-                  "est_usd_today": s.spent_today(day), "daily_cap": cfg["budget"]["daily_usd"],
+        out[r] = {"tasks": counts, "dispatch_count": runs["n"],
                   "duration_s": runs["dur"], "run_ok_ratio": (ok / runs["n"]) if runs["n"] else None,
                   "outbox_pending": s.one("SELECT COUNT(*) c FROM outbox WHERE status='pending'")["c"],
                   "open": [dict(task_id=t["task_id"], status=t["status"], title=t["title"], reason=t["reason"])
@@ -1574,8 +1555,8 @@ def cmd_status(a):
     if not data:
         print("no local state yet (no listener has run).")
     for r, d in data.items():
-        print(f"== {r}: tasks={d['tasks'] or '{}'} dispatches={d['dispatch_count']} est_today=${d['est_usd_today']:.2f}/"
-              f"${d['daily_cap']} outbox_pending={d['outbox_pending']} ok_ratio={d['run_ok_ratio'] if d['run_ok_ratio'] is not None else 'unavailable'}")
+        print(f"== {r}: tasks={d['tasks'] or '{}'} dispatches={d['dispatch_count']} "
+              f"outbox_pending={d['outbox_pending']} ok_ratio={d['run_ok_ratio'] if d['run_ok_ratio'] is not None else 'unavailable'}")
         for t in d["open"]:
             print(f"   {t['task_id'][:12]}  {t['status']:<16} {clip(t['title'], 40)}  {clip(t['reason'], 70)}")
     return 0
@@ -1622,7 +1603,7 @@ def build_parser():
     s.add_argument("--interval", type=int, default=60); s.add_argument("--once", action="store_true")
     s.add_argument("--dry-run", action="store_true"); s.add_argument("--include-history", action="store_true")
     s.add_argument("--replay-since", metavar="ISO8601", help="e.g. 2026-01-31T00:00:00Z")
-    s = sub.add_parser("status", help="local queue/budget dashboard")
+    s = sub.add_parser("status", help="local queue dashboard")
     s.add_argument("--as", dest="role"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("retry", help="re-queue a blocked/failed task")
     s.add_argument("--as", dest="role", required=True); s.add_argument("task_id")

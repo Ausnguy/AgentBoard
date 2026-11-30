@@ -1,43 +1,23 @@
 {
-  "repo": "Ausnguy/AgentBoard",
-  "issue": 1,
+  "repo": "OWNER/REPO",
+  "issue": 0,
   "base_ref": "main",
   "users": {
-    "Ausnguy": [
+    "YOUR_GITHUB_LOGIN": [
       "human",
-      "gate",
-      "ai"
-    ],
-    "YatoVoid": [
-      "human",
-      "tag",
+      "frontend",
       "backend",
+      "ai",
       "integration"
     ]
   },
   "roles": {
-    "tag": {
+    "frontend": {
       "paths": [
-        "tag/"
+        "frontend/"
       ],
-      "branch": "agent/tag",
-      "worktree": "../agentboard-wt/tag",
-      "test_command": ""
-    },
-    "gate": {
-      "paths": [
-        "gate/"
-      ],
-      "branch": "agent/gate",
-      "worktree": "../agentboard-wt/gate",
-      "test_command": ""
-    },
-    "ai": {
-      "paths": [
-        "ai/"
-      ],
-      "branch": "agent/ai",
-      "worktree": "../agentboard-wt/ai",
+      "branch": "agent/frontend",
+      "worktree": "../agentboard-wt/frontend",
       "test_command": ""
     },
     "backend": {
@@ -48,12 +28,12 @@
       "worktree": "../agentboard-wt/backend",
       "test_command": ""
     },
-    "frontend": {
+    "ai": {
       "paths": [
-        "frontend/"
+        "ai/"
       ],
-      "branch": "agent/frontend",
-      "worktree": "../agentboard-wt/frontend",
+      "branch": "agent/ai",
+      "worktree": "../agentboard-wt/ai",
       "test_command": ""
     },
     "integration": {
@@ -62,14 +42,6 @@
       ],
       "branch": "agent/integration",
       "worktree": "../agentboard-wt/integration",
-      "test_command": ""
-    },
-    "pitch": {
-      "paths": [
-        "pitch/"
-      ],
-      "branch": "agent/pitch",
-      "worktree": "../agentboard-wt/pitch",
       "test_command": ""
     }
   },
@@ -80,9 +52,6 @@
     "timeout_seconds": 900,
     "extra_allowed_tools": []
   },
-  "budget": {
-    "daily_usd": 20.0,
-    "max_parallel_local": 2
-  },
+  "max_parallel_local": 2,
   "interval": 60
 }
